@@ -418,7 +418,7 @@ class TemperaturePage(QWidget):
     TOLERANCE_DISTANCE = 0.30 # Pause maximale si distance non valide
     TIMEOUT = 60.0        # Délai total
     TIMEOUT_ACQUISITION = 15.0
-    AGE_DISTANCE_MAX = 0.15
+    AGE_DISTANCE_MAX = 0.50
     DEBUG = True
     COMMANDE = bytes.fromhex("01 03 00 10 00 01 85 CF")
     ENTETE = bytes.fromhex("A4 03 07 07")
