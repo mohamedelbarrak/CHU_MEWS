@@ -180,6 +180,7 @@ class TemperaturePage(QWidget):
         # ==================================================
 
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
 
         self.timer.timeout.connect(
             self.check_measurement
@@ -408,12 +409,16 @@ class TemperaturePage(QWidget):
     PORT_DISTANCE = "/dev/ttyAMA3"
     PORT_TEMPERATURE = "/dev/ttyAMA0"
     BAUD = 9600
-    SEUIL_MM = 20          # Déclenchement : distance <= 20 mm
-    SEUIL_SORTIE_MM = 25   # Tolérance après déclenchement
-    NB_MESURES = 1
-    TIMEOUT = 60.0        # Attente du front
+    SEUIL_MM = 40          # Déclenchement et validation : 0 < distance <= 40 mm
+    SEUIL_SORTIE_MM = 45   # Au-delà : annulation immédiate de la proximité
+    NB_MESURES = 1        # Une seule trame de température valide
+    INTERVALLE_TOF = 0.05 # 50 ms : jusqu'à 20 interrogations/s
+    TIMEOUT_TOF = 0.35   # Délai maximal d'une réponse UART
+    TIMER_MS = 10
+    TOLERANCE_DISTANCE = 0.30 # Pause maximale si distance non valide
+    TIMEOUT = 60.0        # Délai total
     TIMEOUT_ACQUISITION = 15.0
-    AGE_DISTANCE_MAX = 0.8
+    AGE_DISTANCE_MAX = 0.15
     DEBUG = True
     COMMANDE = bytes.fromhex("01 03 00 10 00 01 85 CF")
     ENTETE = bytes.fromhex("A4 03 07 07")
@@ -450,7 +455,9 @@ class TemperaturePage(QWidget):
         self.envoi = 0.0
         self.attente_tof = False
         self.debut_proximite = 0.0
-        self.dernier_log = 0.0
+        self.debut_perte_distance = None
+        self.dernier_log = self.debut
+        self.nb_distances_log = 0
         self.nb_distances = 0
         self.nb_trames_temp = 0
         self.nb_crc_tof = 0
@@ -474,7 +481,7 @@ class TemperaturePage(QWidget):
                                            timeout=0, exclusive=True)
             self.tof.reset_input_buffer()
             self.temp_port.reset_input_buffer()
-            self.timer.start(40)
+            self.timer.start(self.TIMER_MS)
         except (OSError, serial.SerialException) as exc:
             self.show_measure_error(str(exc))
 
@@ -512,10 +519,10 @@ class TemperaturePage(QWidget):
             self.derniere_distance = maintenant
             if self.distance is not None:
                 self.min_distance = d if self.min_distance is None else min(self.min_distance, d)
-        if self.attente_tof and maintenant - self.envoi >= 0.35:
+        if self.attente_tof and maintenant - self.envoi >= self.TIMEOUT_TOF:
             self.attente_tof = False
             self.nb_timeout_tof += 1
-        if not self.attente_tof and maintenant - self.envoi >= 0.20:
+        if not self.attente_tof and maintenant - self.envoi >= self.INTERVALLE_TOF:
             self.tof.reset_input_buffer()
             self.rx_tof.clear()
             self.tof.write(self.COMMANDE)
@@ -553,6 +560,7 @@ class TemperaturePage(QWidget):
         if self.proche:
             self.nb_interruptions += 1
         self.proche = False
+        self.debut_perte_distance = None
 
     def diagnostic(self):
         d = self.derniere_distance_brute
@@ -568,10 +576,15 @@ class TemperaturePage(QWidget):
                 f"déclenchements : {self.nb_declenchements}, interruptions : {self.nb_interruptions}")
 
     def journal(self, maintenant):
-        if self.DEBUG and maintenant - self.dernier_log >= 1.0:
+        duree = maintenant - self.dernier_log
+        if self.DEBUG and duree >= 1.0:
+            frequence = (self.nb_distances - self.nb_distances_log) / duree
             self.dernier_log = maintenant
-            print("[TEMP] " + self.diagnostic().replace("\n", " | ") +
-                  f" | HEX TOF : {self.dernier_hex_tof} | HEX TEMP : {self.dernier_hex_temp}", flush=True)
+            self.nb_distances_log = self.nb_distances
+            print(f"[TEMP] Réponses TOF/s : {frequence:.1f} | " +
+                  self.diagnostic().replace("\n", " | ") +
+                  f" | HEX TOF : {self.dernier_hex_tof} | HEX TEMP : {self.dernier_hex_temp}",
+                  flush=True)
 
     def check_measurement(self):
         if not self.measure_running:
@@ -580,61 +593,91 @@ class TemperaturePage(QWidget):
         maintenant = time.monotonic()
         try:
             self.lire_distance(maintenant)
+
+            if maintenant - self.debut >= self.TIMEOUT:
+                self.show_measure_error(
+                    "Délai total de mesure dépassé.\n" + self.diagnostic())
+                return
+
             frais = (self.distance is not None and
                      maintenant - self.derniere_distance <= self.AGE_DISTANCE_MAX)
-            distance_texte = (f"{self.distance / 10:.1f} cm" if frais else "indisponible")
-            limite = self.SEUIL_SORTIE_MM if self.proche else self.SEUIL_MM
-            valide = frais and self.distance <= limite
+            distance_texte = (f"{self.distance / 10:.1f} cm"
+                              if frais else "indisponible")
+            # Une mesure valide à 40 mm ou moins déclenche l'acquisition.
+            # Une valeur hors mesure n'est jamais assimilée à un front proche.
+            valide = frais and 0 < self.distance <= self.SEUIL_MM
 
             if not valide:
-                self.annuler_acquisition()
-                # Lire les trames pour le diagnostic, mais ne pas les utiliser.
+                if self.proche:
+                    if self.debut_perte_distance is None:
+                        self.debut_perte_distance = maintenant
+                    if ((frais and self.distance > self.SEUIL_SORTIE_MM) or
+                        maintenant - self.debut_perte_distance >= self.TOLERANCE_DISTANCE):
+                        self.annuler_acquisition()
+
+                # Continuer de lire pour le diagnostic, sans retenir de température.
                 list(self.lire_temperatures())
                 self.statusLabel.setText(f"Distance : {distance_texte}")
-                self.infoLabel.setText(f"Rapprochez votre front à {self.SEUIL_MM / 10:g} cm ou moins.")
+                if self.proche:
+                    self.infoLabel.setText("Position à confirmer. Restez immobile.")
+                    if maintenant - self.debut_proximite >= self.TIMEOUT_ACQUISITION:
+                        self.show_measure_error(
+                            "Position non confirmée.\n" + self.diagnostic())
+                        return
+                else:
+                    self.infoLabel.setText(
+                        f"Rapprochez votre front à {self.SEUIL_MM / 10:g} cm ou moins.")
                 self.journal(maintenant)
-                if maintenant - self.debut >= self.TIMEOUT:
-                    self.show_measure_error("Front non détecté ou position instable.\n" + self.diagnostic())
                 return
 
-            if not self.proche:
-                # Purger UNE SEULE FOIS les anciennes données. Le module
-                # GY-614V3DCC envoie ses trames automatiquement à 9600 bauds.
+            if not self.proche or self.debut_perte_distance is not None:
+                # Nouvelle détection ou récupération après une perte de distance.
+                # Écarter les anciennes trames, y compris les trames partielles.
                 self.temp_port.reset_input_buffer()
                 self.rx_temp.clear()
-                self.proche = True
-                self.nb_declenchements += 1
-                self.debut_proximite = maintenant
+                if not self.proche:
+                    self.proche = True
+                    self.nb_declenchements += 1
+                    self.debut_proximite = maintenant
+                    if self.DEBUG:
+                        print(f"[TEMP] Front détecté à {self.distance} mm", flush=True)
+                else:
+                    if self.DEBUG:
+                        print(f"[TEMP] Distance confirmée à {self.distance} mm", flush=True)
+                self.debut_perte_distance = None
                 self.infoLabel.setText("Front détecté. Restez immobile.")
-                self.statusLabel.setText(f"Distance : {distance_texte} | Attente température...")
-                print(f"[TEMP] Front détecté à {self.distance} mm : attente d'une nouvelle trame", flush=True)
+                self.statusLabel.setText(
+                    f"Distance : {distance_texte} | Attente température...")
                 return
 
-            # Ne jamais effacer le tampon ici : une trame de 12 octets
-            # peut arriver en plusieurs lectures successives.
+            if maintenant - self.debut_proximite >= self.TIMEOUT_ACQUISITION:
+                self.show_measure_error(
+                    "Aucune nouvelle trame de température valide.\n" + self.diagnostic())
+                return
+
+            # Une seule trame de température valide suffit. Les températures
+            # hors plage sont ignorées et l'acquisition se poursuit.
             for valeur in self.lire_temperatures():
                 objet, ambiante, corps = self.derniere_temperature
-                print(f"[TEMP] Trame valide : objet={objet:.2f} °C | "
-                      f"ambiante={ambiante:.2f} °C | corps={corps:.2f} °C", flush=True)
-                # Une seule trame suffit pour ce test. Si la valeur est
-                # hors plage, l'afficher en diagnostic sans la sauvegarder.
+                if self.DEBUG:
+                    print(f"[TEMP] Trame valide : objet={objet:.2f} °C | "
+                          f"ambiante={ambiante:.2f} °C | corps={corps:.2f} °C", flush=True)
                 if not 30 <= valeur <= 45:
-                    self.show_measure_error(
-                        f"Trame reçue : corps={corps:.2f} °C, objet={objet:.2f} °C, "
-                        f"ambiante={ambiante:.2f} °C.\n"
-                        "Estimation corporelle hors plage du prototype (30–45 °C).\n"
-                        "Aucune valeur enregistrée.")
+                    if self.DEBUG:
+                        print("[TEMP] Estimation hors plage du prototype, ignorée.", flush=True)
+                    continue
+
+                # Ne pas enregistrer si la dernière distance est devenue trop ancienne.
+                if (self.distance is not None and
+                    0 < self.distance <= self.SEUIL_MM and
+                    time.monotonic() - self.derniere_distance <= self.AGE_DISTANCE_MAX):
+                    self.receive_temperature(valeur)
                     return
-                self.receive_temperature(valeur)
-                return
+                break
 
             self.journal(maintenant)
             self.statusLabel.setText(f"Distance : {distance_texte} | Attente température...")
             self.infoLabel.setText("Front détecté. Attente d'une trame UART valide.")
-            if maintenant - self.debut_proximite >= self.TIMEOUT_ACQUISITION:
-                self.show_measure_error("Aucune nouvelle trame de température valide.\n" + self.diagnostic())
-            elif maintenant - self.debut >= self.TIMEOUT:
-                self.show_measure_error("Délai total de mesure dépassé.\n" + self.diagnostic())
         except (OSError, serial.SerialException) as exc:
             self.show_measure_error(str(exc))
 
